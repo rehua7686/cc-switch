@@ -46,11 +46,17 @@ use std::sync::{Mutex, OnceLock};
 
 /// 获取 Hermes 配置目录
 ///
-/// 默认路径: `~/.hermes/`
-/// 可通过 settings.hermes_config_dir 覆盖
+/// 优先级：settings override > HERMES_HOME > ~/.hermes/
 pub fn get_hermes_dir() -> PathBuf {
     if let Some(override_dir) = get_hermes_override_dir() {
         return override_dir;
+    }
+
+    if let Ok(hermes_home) = std::env::var("HERMES_HOME") {
+        let trimmed = hermes_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
 
     crate::config::get_home_dir().join(".hermes")
@@ -1943,5 +1949,71 @@ user_profile_enabled: false
         assert_eq!(memory, MemoryKind::Memory);
         assert_eq!(user, MemoryKind::User);
         assert!(serde_json::from_str::<MemoryKind>("\"bogus\"").is_err());
+    }
+
+    // ---- get_hermes_dir() path resolution ----
+
+    /// Helper: save and restore a single env var across a test.
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn new(key: &'static str) -> Self {
+            let old = std::env::var(key).ok();
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn uses_hermes_home_env() {
+        let _guard = EnvGuard::new("HERMES_HOME");
+        let _g = test_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("HERMES_HOME", tmp.path());
+        assert_eq!(get_hermes_dir(), tmp.path());
+    }
+
+    #[test]
+    #[serial]
+    fn skips_empty_hermes_home() {
+        let _guard = EnvGuard::new("HERMES_HOME");
+        let _g = test_guard();
+        std::env::set_var("HERMES_HOME", "   ");
+        assert!(get_hermes_dir().ends_with(".hermes"));
+    }
+
+    #[test]
+    #[serial]
+    fn defaults_to_hermes_dir() {
+        let _guard = EnvGuard::new("HERMES_HOME");
+        let _g = test_guard();
+        std::env::remove_var("HERMES_HOME");
+        assert!(get_hermes_dir().ends_with(".hermes"));
+    }
+
+    #[test]
+    #[serial]
+    fn no_tilde_expansion() {
+        // ~/xxx 和 ~ 两种情况都不展开，与 Hermes 自身行为一致
+        let _guard = EnvGuard::new("HERMES_HOME");
+        let _g = test_guard();
+
+        std::env::set_var("HERMES_HOME", "~/custom");
+        assert_eq!(get_hermes_dir(), PathBuf::from("~/custom"));
+
+        std::env::set_var("HERMES_HOME", "~");
+        assert_eq!(get_hermes_dir(), PathBuf::from("~"));
     }
 }
