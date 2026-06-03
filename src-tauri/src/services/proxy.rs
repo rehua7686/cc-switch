@@ -5,7 +5,7 @@
 use crate::app_config::AppType;
 use crate::config::{get_claude_settings_path, read_json_file, write_json_file};
 use crate::database::Database;
-use crate::provider::Provider;
+use crate::provider::{ClaudeActivationMode, Provider};
 use crate::proxy::server::ProxyServer;
 use crate::proxy::switch_lock::SwitchLockManager;
 use crate::proxy::types::*;
@@ -1970,20 +1970,34 @@ impl ProxyService {
         crate::settings::set_current_provider(&app_type_enum, Some(provider_id))
             .map_err(|e| format!("更新本地当前供应商失败: {e}"))?;
 
-        if should_sync_backup {
+        let is_claude_profile_only = matches!(app_type_enum, AppType::Claude)
+            && matches!(
+                provider
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.claude_activation_mode.as_ref()),
+                Some(ClaudeActivationMode::ProfileOnly)
+            );
+        let mut refreshed_codex_takeover_live = false;
+        if should_sync_backup && !is_claude_profile_only {
             self.update_live_backup_from_provider_inner(app_type, &provider)
                 .await?;
 
             if matches!(app_type_enum, AppType::Claude) {
                 self.sync_claude_live_from_provider_while_proxy_active(&provider)
                     .await?;
-            } else if live_taken_over && matches!(app_type_enum, AppType::Codex) {
+            } else if matches!(app_type_enum, AppType::Codex) {
                 self.sync_codex_live_from_provider_while_proxy_active(&provider)
                     .await?;
+                refreshed_codex_takeover_live = true;
             }
         }
 
-        if has_backup && !live_taken_over && matches!(app_type_enum, AppType::Codex) {
+        if has_backup
+            && !live_taken_over
+            && !refreshed_codex_takeover_live
+            && matches!(app_type_enum, AppType::Codex)
+        {
             let effective_settings = build_effective_settings_with_common_config(
                 self.db.as_ref(),
                 &AppType::Codex,
@@ -2227,6 +2241,7 @@ impl ProxyService {
         self.write_codex_live_verbatim(config)
     }
 
+    #[cfg(test)]
     fn write_codex_live_for_provider(
         &self,
         config: &Value,
@@ -2276,7 +2291,7 @@ impl ProxyService {
     fn write_codex_takeover_live_for_provider(
         &self,
         config: &Value,
-        provider: Option<&Provider>,
+        _provider: Option<&Provider>,
     ) -> Result<(), String> {
         if crate::settings::preserve_codex_official_auth_on_switch() {
             if let Some(auth) = config
@@ -2298,7 +2313,7 @@ impl ProxyService {
             }
         }
 
-        self.write_codex_live_for_provider(config, provider)
+        self.write_codex_live_verbatim(config)
     }
 
     fn write_codex_live_verbatim(&self, config: &Value) -> Result<(), String> {
