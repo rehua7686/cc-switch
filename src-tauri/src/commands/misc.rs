@@ -2408,8 +2408,14 @@ pub async fn open_provider_terminal(
     let env_vars = extract_env_vars_from_config(config, &app_type);
 
     // 根据平台启动终端，传入提供商ID用于生成唯一的配置文件名
-    launch_terminal_with_env(env_vars, &providerId, launch_cwd.as_deref())
-        .map_err(|e| format!("启动终端失败: {e}"))?;
+    launch_terminal_with_env(
+        env_vars,
+        &providerId,
+        &provider.name,
+        &app,
+        launch_cwd.as_deref(),
+    )
+    .map_err(|e| format!("启动终端失败: {e}"))?;
 
     Ok(true)
 }
@@ -2506,6 +2512,8 @@ fn resolve_launch_cwd(cwd: Option<String>) -> Result<Option<PathBuf>, String> {
 fn launch_terminal_with_env(
     env_vars: Vec<(String, String)>,
     provider_id: &str,
+    provider_name: &str,
+    app: &str,
     cwd: Option<&Path>,
 ) -> Result<(), String> {
     let temp_dir = std::env::temp_dir();
@@ -2520,7 +2528,11 @@ fn launch_terminal_with_env(
 
     #[cfg(target_os = "macos")]
     {
-        launch_macos_terminal(&config_file, cwd)?;
+        let anthropic_model = env_vars
+            .iter()
+            .find(|(key, _)| key == "ANTHROPIC_MODEL")
+            .map(|(_, value)| value.as_str());
+        launch_macos_terminal(&config_file, cwd, provider_name, app, anthropic_model)?;
         Ok(())
     }
 
@@ -2562,7 +2574,13 @@ fn write_claude_config(
 
 /// macOS: 根据用户首选终端启动
 #[cfg(target_os = "macos")]
-fn launch_macos_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> Result<(), String> {
+fn launch_macos_terminal(
+    config_file: &std::path::Path,
+    cwd: Option<&Path>,
+    provider_name: &str,
+    app: &str,
+    anthropic_model: Option<&str>,
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
     let preferred = crate::settings::get_preferred_terminal();
@@ -2571,11 +2589,29 @@ fn launch_macos_terminal(config_file: &std::path::Path, cwd: Option<&Path>) -> R
     let temp_dir = std::env::temp_dir();
     let script_file = temp_dir.join(format!("cc_switch_launcher_{}.sh", std::process::id()));
     let config_path = config_file.to_string_lossy();
-    let cd_command = build_shell_cd_command(cwd);
 
     // Write the shell script to a temp file
-    let script_content = format!(
-        r#"#!/bin/bash
+    let script_content = if terminal == "cmux" {
+        let model_flag = anthropic_model
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" --model {}", shell_single_quote(m)))
+            .unwrap_or_default();
+        format!(
+            r#"#!/bin/bash
+trap 'rm -f "{config_path}" "{script_file}"' EXIT
+echo "Using provider-specific claude config:"
+echo "{config_path}"
+claude --settings "{config_path}"{model_flag} --session-id "$(uuidgen)"
+exec bash --norc --noprofile
+"#,
+            config_path = config_path,
+            script_file = script_file.display(),
+            model_flag = model_flag,
+        )
+    } else {
+        let cd_command = build_shell_cd_command(cwd);
+        format!(
+            r#"#!/bin/bash
 trap 'rm -f "{config_path}" "{script_file}"' EXIT
 {cd_command}
 echo "Using provider-specific claude config:"
@@ -2583,10 +2619,11 @@ echo "{config_path}"
 claude --settings "{config_path}"
 exec bash --norc --noprofile
 "#,
-        config_path = config_path,
-        script_file = script_file.display(),
-        cd_command = cd_command,
-    );
+            config_path = config_path,
+            script_file = script_file.display(),
+            cd_command = cd_command,
+        )
+    };
 
     std::fs::write(&script_file, &script_content).map_err(|e| format!("写入启动脚本失败: {e}"))?;
 
@@ -2604,11 +2641,18 @@ exec bash --norc --noprofile
         "ghostty" => launch_macos_ghostty(&script_file),
         "wezterm" => launch_macos_open_app("WezTerm", &script_file, true),
         "kaku" => launch_macos_open_app("Kaku", &script_file, true),
+        "cmux" => {
+            let title = crate::session_manager::terminal::cmux::format_cmux_workspace_title(
+                provider_name,
+                app,
+            );
+            launch_macos_cmux(config_file, &script_file, cwd, &title)
+        }
         _ => launch_macos_terminal_app(&script_file), // "terminal" or default
     };
 
     // If preferred terminal fails and it's not the default, try Terminal.app as fallback
-    if result.is_err() && terminal != "terminal" {
+    if result.is_err() && terminal != "terminal" && terminal != "cmux" {
         log::warn!(
             "首选终端 {} 启动失败，回退到 Terminal.app: {:?}",
             terminal,
@@ -2618,6 +2662,37 @@ exec bash --norc --noprofile
     }
 
     result
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_launch_artifacts(config_file: &std::path::Path, script_file: &std::path::Path) {
+    let _ = std::fs::remove_file(config_file);
+    let _ = std::fs::remove_file(script_file);
+}
+
+/// macOS: cmux — 新建 workspace（标题 + cwd），再 send provider 启动脚本
+#[cfg(target_os = "macos")]
+fn launch_macos_cmux(
+    config_file: &std::path::Path,
+    script_file: &std::path::Path,
+    cwd: Option<&Path>,
+    workspace_title: &str,
+) -> Result<(), String> {
+    let command = format!(
+        "bash {}",
+        shell_single_quote(&script_file.to_string_lossy())
+    );
+    let launch = crate::session_manager::terminal::cmux::CmuxWorkspaceLaunch {
+        title: workspace_title.to_string(),
+        cwd: cwd.map(|p| p.to_path_buf()),
+        command,
+    };
+    if let Err(e) = crate::session_manager::terminal::cmux::run_cmux_workspace(&launch) {
+        // 启动失败时清理临时 settings / 脚本，避免 /tmp 堆积
+        cleanup_launch_artifacts(config_file, script_file);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// macOS: Terminal.app
@@ -3121,10 +3196,27 @@ read -n 1 -s
             "ghostty" => launch_macos_ghostty(&script_file),
             "wezterm" => launch_macos_open_app("WezTerm", &script_file, true),
             "kaku" => launch_macos_open_app("Kaku", &script_file, true),
+            "cmux" => {
+                // 工具栏「在终端中运行」路径：无 provider 名，用 label 拼 workspace 标题
+                let title = crate::session_manager::terminal::cmux::format_cmux_workspace_title(
+                    label, "claude",
+                );
+                let command = format!(
+                    "bash {}",
+                    shell_single_quote(&script_file.to_string_lossy())
+                );
+                crate::session_manager::terminal::cmux::run_cmux_workspace(
+                    &crate::session_manager::terminal::cmux::CmuxWorkspaceLaunch {
+                        title,
+                        cwd: None,
+                        command,
+                    },
+                )
+            }
             _ => launch_macos_terminal_app(&script_file),
         };
 
-        if result.is_err() && terminal != "terminal" {
+        if result.is_err() && terminal != "terminal" && terminal != "cmux" {
             log::warn!(
                 "首选终端 {} 启动失败，回退到 Terminal.app: {:?}",
                 terminal,
