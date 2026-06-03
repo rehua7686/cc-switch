@@ -292,7 +292,7 @@ fn sync_single_antigravity_db(
 
     let mut imported: u32 = 0;
     let mut skipped: u32 = 0;
-    let max_idx = gen_entries.len() as i64;
+    let max_idx = gen_entries.last().map(|e| e.idx + 1).unwrap_or(0);
 
     // 获取会话 ID
     let session_id = trajectory_meta
@@ -300,8 +300,9 @@ fn sync_single_antigravity_db(
         .and_then(|m| m.session_id.clone());
 
     // 处理每个 gen_metadata 条目，计算 delta
-    for (idx, entry) in gen_entries.iter().enumerate() {
-        if (idx as i64) < last_gen_idx {
+    for entry in &gen_entries {
+        let idx = entry.idx;
+        if idx < last_gen_idx {
             continue; // 已处理过
         }
 
@@ -314,7 +315,7 @@ fn sync_single_antigravity_db(
 
             // 优先用 steps 表的精确时间戳，没有 steps 的条目用文件修改时间
             let created_at = step_timestamps
-                .get(&(idx as i64))
+                .get(&idx)
                 .copied()
                 .unwrap_or(file_modified_secs);
 
@@ -395,6 +396,7 @@ fn read_trajectory_metadata(conn: &rusqlite::Connection) -> Option<TrajectoryMet
 /// 单个 gen_metadata 条目
 #[derive(Debug)]
 struct GenMetadataEntry {
+    idx: i64,
     token_data: Option<AntigravityTokenData>,
 }
 
@@ -409,16 +411,17 @@ fn read_gen_metadata_entries(conn: &rusqlite::Connection) -> Vec<GenMetadataEntr
 
     let rows = stmt
         .query_map([], |row| {
-            let _idx: i64 = row.get(0)?;
+            let idx: i64 = row.get(0)?;
             let data: Vec<u8> = row.get(1)?;
-            Ok(data)
+            Ok((idx, data))
         })
         .ok();
 
     if let Some(rows) = rows {
         for row in rows.flatten() {
-            let token_data = parse_gen_metadata_blob(&row);
-            entries.push(GenMetadataEntry { token_data });
+            let (idx, data) = row;
+            let token_data = parse_gen_metadata_blob(&data);
+            entries.push(GenMetadataEntry { idx, token_data });
         }
     }
 
